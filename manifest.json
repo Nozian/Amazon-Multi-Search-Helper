@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Amazon Toolkit — 検索・書店比較・ほしい物整理",
   "short_name": "AMZ Toolkit",
-  "version": "1.8.1",
+  "version": "1.8.2",
   "description": "Amazon横断検索・ほしい物リスト整理、固定列数、中古価格、説明文検索、任意のGemini AI意味検索、CSV出力。",
   "permissions": [
     "tabs",

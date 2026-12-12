@@ -23,6 +23,7 @@
   let entries=new Map();
   let panel=null;
   let nativeVisible=false;
+  let nativeOnly=false; // Until the page is reloaded; preserves the user's global setting.
   let collecting=false;
   let abortCollection=false;
   let userPaused=false; // Persists for this tab until the user explicitly resumes.
@@ -474,9 +475,7 @@
   }
   function setNativeVisibility(show){
     nativeVisible=Boolean(show);
-    document.documentElement.classList.toggle('amtk-wl-hide-native',!!panel&&!nativeVisible&&!collecting&&entries.size>0);
-    const b=document.getElementById('amtk-wl-native');
-    if(b)b.textContent=nativeVisible?'オリジナル表示を閉じる':'Amazon元の表示';
+    document.documentElement.classList.toggle('amtk-wl-hide-native',!!panel&&!nativeOnly&&!nativeVisible&&!collecting&&entries.size>0);
   }
   function ensureFloatingStop(){
     if(floatingStop?.isConnected)return floatingStop;
@@ -495,7 +494,7 @@
   }
   function updateFloatingStop(){
     const busy=collecting||fetchingDescriptions||(!userPaused&&(priceQueue.length>0||priceActive.size>0));
-    const shouldShow=busy||userPaused;
+    const shouldShow=!nativeOnly&&(busy||userPaused);
     if(!shouldShow){floatingStop?.remove();floatingStop=null;return;}
     const surface=ensureFloatingStop();if(!surface)return;
     const progress=surface.querySelector('#amtk-wl-float-progress');
@@ -521,6 +520,20 @@
     priceOptIn=false;
     priceQueue=[];queueSet.clear();
     for(const controller of priceControllers)controller.abort();
+  }
+  function showNativeOnly(){
+    nativeOnly=true;
+    abortCollection=true;
+    stopDescriptions=true;
+    pausePriceWork();
+    descriptionController?.abort();
+    clearTimeout(scanTimer);scanTimer=0;
+    clearTimeout(renderTimer);
+    clearTimeout(filterRefreshTimer);
+    clearTimeout(priceResumeTimer);
+    clearPanel();
+    document.getElementById('amtk-wl-modal')?.remove();
+    document.querySelector('#g-items a[href], #g-items button:not([disabled])')?.focus({preventScroll:true});
   }
   function stopAll(){
     if(!(collecting||fetchingDescriptions||priceActive.size||priceQueue.length))return;
@@ -648,6 +661,7 @@
     }
   }
   function showTextModal(text){
+    if(nativeOnly)return;
     document.getElementById('amtk-wl-modal')?.remove();
     const wrap=el('div','amtk-wl-modal');wrap.id='amtk-wl-modal';
     const content=el('div','amtk-wl-modal-content');
@@ -661,7 +675,7 @@
   }
   function sleep(ms){return new Promise(resolve=>setTimeout(resolve,ms));}
   async function gatherAll(){
-    if(collecting)return;
+    if(nativeOnly||collecting)return;
     collecting=true;abortCollection=false;
     userPaused=false;stopDescriptions=false;
     pausePriceWork();updateFloatingStop();
@@ -672,8 +686,9 @@
     drawSoon();
     await sleep(180);
     let pos=0,step=0,stale=0,lastSize=entries.size,lastHeight=0,completed=false;
-    window.scrollTo({top:0,behavior:'instant'});
     try{
+      if(abortCollection)return;
+      window.scrollTo({top:0,behavior:'instant'});
       while(step<180&&!abortCollection&&currentListId()===currentId){
         const height=Math.max(document.documentElement.scrollHeight,document.body.scrollHeight);
         const view=Math.max(window.innerHeight,500);
@@ -700,7 +715,7 @@
       persistSoon();
       updateFloatingStop();
       setNativeVisibility(oldNative);
-      window.scrollTo({top:previousScroll,behavior:'instant'});
+      if(!nativeOnly)window.scrollTo({top:previousScroll,behavior:'instant'});
       status(`${entries.size}件収集。${abortCollection?'停止しました。':completed?'ページ下部まで走査しました。':'最大走査数に達しました。'} Amazon側で未配信の項目は取得できない場合があります。`);
       drawSoon();
       updateFloatingStop();
@@ -791,7 +806,7 @@
     return description?{status:'ok',description}:{status:'unavailable'};
   }
   async function bulkDescriptions(){
-    if(fetchingDescriptions)return;
+    if(nativeOnly||fetchingDescriptions)return;
     const targets=[];
     const now=Date.now();
     const seen=new Set();
@@ -831,7 +846,7 @@
     status(`商品説明：${added}件取得・${failed}件取得できず${blocked?'・Amazonのアクセス制限で停止':''}${stopDescriptions?'・ユーザーが停止':''}。収集済み説明文は通常検索とAI検索で使えます。`);
   }
   async function runAISearch(){
-    if(aiRunning)return;
+    if(nativeOnly||aiRunning)return;
     const query=aiQuery.trim();
     if(!query){aiMessage='AIで探したい内容を入力してください。';setAiMessage();return;}
     const arr=rows();if(!arr.length){aiMessage='検索できる商品がまだありません。';setAiMessage();return;}
@@ -844,9 +859,11 @@
     const matches=new Map();let scanned=0;
     try{
       for(let start=0;start<items.length;start+=40){
+        if(nativeOnly)return;
         const chunk=items.slice(start,start+40);
         const records=chunk.map((item,i)=>({i,title:item.title.slice(0,220),description:(item.description||'').slice(0,600),tags:(getNote(item.id).tag||'').slice(0,60)}));
         const result=await chrome.runtime.sendMessage({type:'amtk-ai-search',query,items:records});
+        if(nativeOnly)return; // A request already handed off cannot be recalled here.
         if(!result?.ok)throw Error(result?.error||'AI検索の通信に失敗しました');
         for(const row of result.matches||[]){
           const item=chunk[row.i];if(!item)continue;
@@ -870,7 +887,7 @@
     const b=panel?.querySelector('#amtk-wl-ai-search');if(b)b.disabled=aiRunning;
   }
   function draw(){
-    if(!settings.amtkWishlistEnabled){clearPanel();floatingStop?.remove();floatingStop=null;return;}
+    if(nativeOnly||!settings.amtkWishlistEnabled){clearPanel();return;}
     updateFloatingStop();
     makePanel();if(!panel)return;
     const signature=`${currentId}|${entries.size}|${dataRevision}|${settings.amtkWishlistCols}|${nativeVisible}|${collecting}|${fetchingDescriptions}|${userPaused}|${priceOptIn}|${lastError}`;
@@ -918,7 +935,9 @@
     actions.append(btn('ChatGPT ↗',()=>openAI('https://chatgpt.com/')));
     actions.append(btn('Gemini ↗',()=>openAI('https://gemini.google.com/app')));
     actions.append(btn('Claude ↗',()=>openAI('https://claude.ai/new')));
-    actions.append(btn(nativeVisible?'オリジナル表示を閉じる':'Amazon元の表示',()=>{setNativeVisibility(!nativeVisible);lastSignature='';drawSoon();},'amtk-wl-native-btn'));
+    const nativeButton=btn('Amazon元の表示',showNativeOnly,'amtk-wl-native-btn');
+    nativeButton.title='このページの拡張表示を閉じます。戻すにはページを再読み込み。';
+    actions.append(nativeButton);
     head.append(actions);panel.append(head);
     const line=el('div','amtk-wl-status',collectionLog||lastError||'軽量モード：60件ずつ表示。中古価格は開始ボタンを押すまで通信しません。');line.id='amtk-wl-status';panel.append(line);
     const finder=el('div','amtk-wl-finder');
@@ -998,10 +1017,10 @@
     }
     setNativeVisibility(nativeVisible);
   }
-  function drawSoon(){clearTimeout(renderTimer);renderTimer=setTimeout(draw,260);}
+  function drawSoon(){if(nativeOnly)return;clearTimeout(renderTimer);renderTimer=setTimeout(draw,260);}
   function scheduleScan(){
-    if(document.hidden||scanTimer)return;
-    scanTimer=setTimeout(()=>{scanTimer=0;if(document.hidden)return;getListSwitch();scan();draw();},700);
+    if(nativeOnly||document.hidden||scanTimer)return;
+    scanTimer=setTimeout(()=>{scanTimer=0;if(nativeOnly||document.hidden)return;getListSwitch();scan();draw();},700);
   }
   function getListSwitch(){
     const id=currentListId();
@@ -1022,6 +1041,7 @@
       settings={...defaults,...cfg};cache=local[KEY]||{};notes=local[NOTES]||{};priceCache=local[PRICE_CACHE]||{};descriptions=local[DESC_KEY]||{};
       getListSwitch();mergeDescriptions();scan();draw();updatePricingStatus();
       chrome.storage.onChanged.addListener((changes,area)=>{
+        if(nativeOnly)return;
         if(area==='local' && changes[DESC_KEY]){
           descriptions=changes[DESC_KEY].newValue||{};mergeDescriptions();
         }
@@ -1032,11 +1052,12 @@
         }
       });
       new MutationObserver(mutations=>{
+        if(nativeOnly)return;
         const nativeChanged=mutations.some(m=>(m.target.nodeType===3?m.target.parentElement:m.target)?.closest?.('#g-items') ||
           [...m.addedNodes,...m.removedNodes].some(n=>n.nodeType===1 && (n.id==='g-items'||n.querySelector?.('#g-items'))));
         if(nativeChanged||currentListId()!==currentId)scheduleScan();
       }).observe(document.documentElement,{childList:true,subtree:true,characterData:true,attributes:true,attributeFilter:['data-date-added','data-added-date','datetime']});
-      document.addEventListener('visibilitychange',()=>{if(!document.hidden){getListSwitch();scheduleScan();scheduleAutoPrices();}});
+      document.addEventListener('visibilitychange',()=>{if(!nativeOnly&&!document.hidden){getListSwitch();scheduleScan();scheduleAutoPrices();}});
     }catch(err){console.warn('Amazon Toolkit wishlist initialization:',err);}
   }
   init();

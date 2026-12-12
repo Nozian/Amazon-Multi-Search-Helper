@@ -41,6 +41,7 @@ const expectTitles = async (page, expected) => {
         document.addEventListener('DOMContentLoaded',()=>{${source}});
       `});
     }
+    const css=simulated?'<style>'+fs.readFileSync(path.join(root,'amazon.css'),'utf8')+'</style>':'';
     const sample=[
       item('B000000001','古い本','<span id="itemAddedDate_1">追加日：2025年2月8日</span>'),
       item('B000000002','日付不明','<span class="publication-date">2027-01-01</span>'),
@@ -53,7 +54,7 @@ const expectTitles = async (page, expected) => {
       if(url.host==='www.amazon.co.jp' && url.pathname.startsWith('/hz/wishlist/ls/')){
         const items=url.pathname.endsWith('/unknown')?
           item('B000000007','日付なし 一冊目')+item('B000000008','日付なし 二冊目'):sample;
-        return route.fulfill({contentType:'text/html; charset=utf-8',body:`<meta charset="utf-8"><h1>テスト用リスト</h1><ul id="g-items">${items}</ul>`});
+        return route.fulfill({contentType:'text/html; charset=utf-8',body:`<meta charset="utf-8">${css}<h1>テスト用リスト</h1><ul id="g-items">${items}</ul>`});
       }
       return route.abort();
     });
@@ -86,8 +87,23 @@ const expectTitles = async (page, expected) => {
     assert.match(await page.locator('#amtk-wl-sort-hint').textContent(),/Amazon表示順/);
     await page.locator('#g-items').evaluate(el=>el.prepend(el.lastElementChild));
     await expectTitles(page,['日付なし 二冊目','日付なし 一冊目']);
+    const native=page.locator('#g-items');
+    assert.equal(await native.isVisible(),false);
+    await page.getByRole('button',{name:'全件収集を試す'}).click();
+    await page.locator('#amtk-wl-floating-stop').waitFor();
+    await page.getByRole('button',{name:'Amazon元の表示',exact:true}).click();
+    assert.equal(await native.isVisible(),true);
+    assert.equal(await page.locator('#amtk-wishlist-panel,#amtk-wl-floating-stop,#amtk-wl-modal').count(),0);
+    assert.equal(await page.locator('html').evaluate(e=>e.classList.contains('amtk-wl-hide-native')),false);
+    await native.evaluate(e=>{ e.append(e.lastElementChild); document.dispatchEvent(new Event('visibilitychange')); });
+    await page.waitForTimeout(1150);
+    assert.equal(await page.locator('#amtk-wishlist-panel,#amtk-wl-floating-stop,#amtk-wl-modal').count(),0);
+    assert.equal(await native.isVisible(),true);
+    await page.reload();
+    await page.getByRole('button',{name:'Amazon元の表示',exact:true}).waitFor();
+    assert.equal(await native.isVisible(),false);
     assert.deepEqual(errors,[]);
-    console.log('PASS: Japanese/ISO/English date sorting, tied/invalid/absent dates, live native reordering, lazy-loaded new items, search, cache reload, list switch');
+    console.log('PASS: Japanese/ISO/English date sorting, tied/invalid/absent dates, live native reordering, lazy-loaded new items, search, cache reload, list switch, and native-only mode during collection and until reload');
   }finally{
     await context?.close();
     fs.rmSync(folder,{recursive:true,force:true});
