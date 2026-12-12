@@ -60,6 +60,8 @@
   let lastPriceStartedAt=0;
   let filterText='';
   let filterMode='all';
+  let sortMode='newest';
+  let nativeOrder=new Map();
   let pricePausedUntil=0;
   let priceResumeTimer=0;
   let priceCacheTimer=0;
@@ -111,6 +113,31 @@
     }
     return '';
   }
+  const addedDateSelector='[data-date-added],[data-added-date],[id^="itemAddedDate"],[id^="itemDateAdded"],[id^="item-added-date"],.g-item-added-date,.itemAddedDate';
+  function parseAddedDay(value){
+    const text=String(value??'').normalize('NFKC').trim();
+    const numeric=text.match(/^(\d{4})(?:[-/.](\d{1,2})[-/.](\d{1,2})|年\s*(\d{1,2})月\s*(\d{1,2})日)(?=$|[T\s（(])/u);
+    const us=text.match(/^(?:Added(?:\s+on)?\s*[:：]?\s*)?([a-z]+)\.?\s+(\d{1,2}),\s*(\d{4})$/i);
+    const months=['jan','feb','mar','apr','may','jun','jul','aug','sep','oct','nov','dec'];
+    const year=Number(numeric?.[1]??us?.[3]);
+    const month=numeric?Number(numeric[2]??numeric[4]):us?months.indexOf(us[1].slice(0,3).toLowerCase())+1:0;
+    const day=Number(numeric?.[3]??numeric?.[5]??us?.[2]);
+    if(!(year>=1900 && year<=9999 && month>=1 && month<=12 && day>=1 && day<=31))return null;
+    const time=Date.UTC(year,month-1,day);
+    return new Date(time).getUTCMonth()===month-1?time:null;
+  }
+  function addedDayFrom(item){
+    const candidates=[item,...item.querySelectorAll(addedDateSelector)];
+    for(const node of candidates){
+      const value=node.getAttribute('data-date-added')||node.getAttribute('data-added-date')||
+        (node!==item?(node.getAttribute('datetime')||node.querySelector('time[datetime]')?.getAttribute('datetime')||node.textContent):'');
+      const parsed=parseAddedDay(String(value??'').normalize('NFKC').trim()
+        .replace(/^(?:リストに追加した日|ほしい物リストに追加した日|追加日|登録日|追加済み)\s*[:：]?\s*/u,'')
+        .replace(/\s*(?:に追加|に登録)(?:されました)?\s*$/u,''));
+      if(parsed!==null)return parsed;
+    }
+    return null;
+  }
   function recordFrom(el){
     const title=findText(el,['a[id^="itemName_"]','a[id*="itemName"]','.g-item-details a[href*="/dp/"]','.g-item-details .a-link-normal','.g-item-details h2','h2 a', 'a[href*="/dp/"]', 'img[alt]']);
     if(!title||/^(読み込み中|loading|商品名|amazon|ほしい物リスト)$/i.test(title))return null;
@@ -122,7 +149,7 @@
     const used=typeof AMTKUsed!=='undefined'?AMTKUsed.fromWishlist(el):null;
     const asin=id?.startsWith('asin:')?id.slice(5):'';
     const extra=asin&&descriptions[asin]?.description?{description:descriptions[asin].description,descriptionFetchedAt:descriptions[asin].at,descriptionState:'ok'}:{};
-    return {id:key,title,price,url:href,image:imageSrc(el),...extra,...(used||{})};
+    return {id:key,title,price,url:href,image:imageSrc(el),addedDay:addedDayFrom(el),...extra,...(used||{})};
   }
   function mergeDescriptions(){
     let count=0;
@@ -137,11 +164,14 @@
   }
   function scan(){
     let modified=0;
+    const visibleOrder=new Map();
     for(const el of sources()){
       const record=recordFrom(el);
       if(!record)continue;
+      if(!visibleOrder.has(record.id))visibleOrder.set(record.id,visibleOrder.size);
       const previous=entries.get(record.id);
       const updated={...previous,...record};
+      if(record.addedDay===null && Number.isFinite(previous?.addedDay))updated.addedDay=previous.addedDay;
       // Saved offer details survive rescans where Amazon omits used-price information.
       if(previous?.description && !record.description)updated.description=previous.description;
       if(previous?.descriptionState && !record.descriptionState)updated.descriptionState=previous.descriptionState;
@@ -154,7 +184,12 @@
         modified++;
       }
     }
-    if(modified){dataRevision++;persistSoon(); if(!collecting)drawSoon();}
+    // Refresh from the current Amazon DOM, not the old insertion order of the cache.
+    const orderChanged=visibleOrder.size!==nativeOrder.size ||
+      [...visibleOrder].some(([id,rank])=>nativeOrder.get(id)!==rank);
+    nativeOrder=visibleOrder;
+    if(modified)persistSoon();
+    if(modified||orderChanged){dataRevision++;if(!collecting)drawSoon();}
     scheduleAutoPrices();
     return modified;
   }
@@ -695,10 +730,27 @@
   function renderFilteredGrid(){
     const grid=panel?.querySelector('.amtk-wl-grid');
     if(!grid)return;
-    const filterKey=JSON.stringify([filterText,filterMode,aiQuery,!!aiMatches]);
+    const filterKey=JSON.stringify([filterText,filterMode,sortMode,aiQuery,!!aiMatches]);
     if(filterKey!==lastFilterKey){gridPage=0;lastFilterKey=filterKey;}
     const matching=rows().filter(itemMatches);
+    const byNative=(a,b)=>(nativeOrder.get(a.id)??Number.MAX_SAFE_INTEGER)-(nativeOrder.get(b.id)??Number.MAX_SAFE_INTEGER);
     if(aiMatches)matching.sort((a,b)=>(aiMatches.get(b.id)?.score||0)-(aiMatches.get(a.id)?.score||0));
+    else if(sortMode==='newest'){
+      matching.sort((a,b)=>{
+        const at=Number.isFinite(a.addedDay)?a.addedDay:-Infinity;
+        const bt=Number.isFinite(b.addedDay)?b.addedDay:-Infinity;
+        return at===bt?byNative(a,b):(at>bt?-1:1);
+      });
+    }else matching.sort(byNative);
+    const sort=panel.querySelector('#amtk-wl-sort');
+    if(sort)sort.disabled=!!aiMatches;
+    const sortHint=panel.querySelector('#amtk-wl-sort-hint');
+    if(sortHint){
+      const unknown=matching.filter(item=>!Number.isFinite(item.addedDay)).length;
+      sortHint.textContent=aiMatches?'AIの関連度順':sortMode!=='newest'||!unknown?'':
+        unknown===matching.length?'追加日が見つからないため、現在のAmazon表示順を使用。':
+        `追加日不明の${unknown}件は、日付付きの商品の後に表示。`;
+    }
     const results=panel.querySelector('#amtk-wl-match-count');
     if(results)results.textContent=`${matching.length}件ヒット / ${entries.size}件収集済み${aiMatches?'（AI候補）':''}`;
     const pages=Math.max(1,Math.ceil(matching.length/GRID_PAGE_SIZE));
@@ -878,7 +930,14 @@
       const option=el('option','',label);option.value=id;mode.append(option);
     }
     mode.value=filterMode;
-    finder.append(query,mode);
+    const sort=el('select','amtk-wl-filter');sort.id='amtk-wl-sort';sort.setAttribute('aria-label','ほしい物リストの並び順');
+    for(const [id,label] of [['newest','追加が新しい順'],['native','Amazonの表示順']]){
+      const option=el('option','',label);option.value=id;sort.append(option);
+    }
+    sort.value=sortMode;
+    sort.addEventListener('change',()=>{sortMode=sort.value;renderFilteredGrid();});
+    const sortHint=el('small','amtk-wl-match-count');sortHint.id='amtk-wl-sort-hint';sortHint.setAttribute('aria-live','polite');
+    finder.append(query,mode,sort,sortHint);
     const counter=el('span','amtk-wl-match-count');counter.id='amtk-wl-match-count';finder.append(counter);
     const clear=btn('クリア',()=>{filterText='';filterMode='all';query.value='';mode.value='all';renderFilteredGrid();query.focus();},'amtk-wl-clear');
     finder.append(clear);panel.append(finder);
@@ -948,7 +1007,7 @@
     const id=currentListId();
     if(id===currentId)return;
     currentId=id;
-    pausePriceWork();gridPage=0;lastFilterKey='';
+    pausePriceWork();gridPage=0;lastFilterKey='';nativeOrder=new Map();
     filterText='';filterMode='all';aiMatches=null;aiQuery='';
     priceQueue=[];queueSet.clear();
     entries=new Map((cache[id]?.items||[]).filter(x=>x?.id&&x?.title).map(x=>[x.id,x]));
@@ -973,10 +1032,10 @@
         }
       });
       new MutationObserver(mutations=>{
-        const nativeChanged=mutations.some(m=>m.target?.closest?.('#g-items') ||
+        const nativeChanged=mutations.some(m=>(m.target.nodeType===3?m.target.parentElement:m.target)?.closest?.('#g-items') ||
           [...m.addedNodes,...m.removedNodes].some(n=>n.nodeType===1 && (n.id==='g-items'||n.querySelector?.('#g-items'))));
         if(nativeChanged||currentListId()!==currentId)scheduleScan();
-      }).observe(document.documentElement,{childList:true,subtree:true});
+      }).observe(document.documentElement,{childList:true,subtree:true,characterData:true,attributes:true,attributeFilter:['data-date-added','data-added-date','datetime']});
       document.addEventListener('visibilitychange',()=>{if(!document.hidden){getListSwitch();scheduleScan();scheduleAutoPrices();}});
     }catch(err){console.warn('Amazon Toolkit wishlist initialization:',err);}
   }
